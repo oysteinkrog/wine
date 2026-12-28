@@ -96,6 +96,12 @@ static BOOL STDMETHODCALLTYPE dxcore_adapter_IsValid(IDXCoreAdapter *iface)
     return FALSE;
 }
 
+/* Mesa's CPU Vulkan driver (lavapipe): vendor 0x10005, VK_VENDOR_ID_MESA, of which a PCI id keeps 16 bits. */
+static BOOL is_software_adapter(const struct dxcore_adapter *adapter)
+{
+    return (adapter->identifier.vendor_id & 0xffff) == 0x0005;
+}
+
 static BOOL STDMETHODCALLTYPE dxcore_adapter_IsAttributeSupported(IDXCoreAdapter *iface, REFGUID attribute)
 {
     TRACE("iface %p, attribute %s.\n", iface, debugstr_guid(attribute));
@@ -230,8 +236,7 @@ static HRESULT STDMETHODCALLTYPE dxcore_adapter_GetProperty(IDXCoreAdapter *ifac
             break;
 
         case IsHardware:
-            FIXME("Returning all adapters as Hardware.\n");
-            *(BYTE *)buffer = 1;
+            *(BYTE *)buffer = !is_software_adapter(adapter);
             break;
 
         case IsIntegrated:
@@ -638,7 +643,7 @@ static HRESULT get_registry_adapters(struct dxcore_adapter_list *list)
     SP_DEVINFO_DATA dev = {.cbSize = sizeof(dev)};
     struct dxcore_adapter *adapter;
     HDEVINFO set;
-    DWORD i;
+    DWORD i, count;
 
     set = SetupDiGetClassDevsW(&GUID_DEVCLASS_DISPLAY, NULL, NULL, DIGCF_PRESENT);
     if (set == INVALID_HANDLE_VALUE) return E_FAIL;
@@ -661,6 +666,20 @@ static HRESULT get_registry_adapters(struct dxcore_adapter_list *list)
         list->adapters[list->adapter_count++] = adapter;
     }
     SetupDiDestroyDeviceInfoList(set);
+
+    /* Leave the software renderer out when there is a real GPU, as DXVK does: Windows ML picked it, Direct3D 12 then
+     * found no such adapter, and inference fell back to the CPU. */
+    for (i = count = 0; i < list->adapter_count; i++)
+        if (!is_software_adapter(list->adapters[i])) count++;
+    if (count && count < list->adapter_count)
+    {
+        for (i = count = 0; i < list->adapter_count; i++)
+        {
+            if (is_software_adapter(list->adapters[i])) free(list->adapters[i]);
+            else list->adapters[count++] = list->adapters[i];
+        }
+        list->adapter_count = count;
+    }
     return list->adapter_count ? S_OK : E_FAIL;
 }
 
