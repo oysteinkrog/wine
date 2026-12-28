@@ -26,6 +26,8 @@
 #include "setupapi.h"
 #include "devguid.h"
 #include "devpkey.h"
+#include "winternl.h"
+#include "ddk/d3dkmthk.h"
 
 #include "wine/debug.h"
 
@@ -284,6 +286,39 @@ static BOOL STDMETHODCALLTYPE dxcore_adapter_IsQueryStateSupported(IDXCoreAdapte
     return FALSE;
 }
 
+/* The budget and usage the Vulkan driver reports for this process (VK_EXT_memory_budget, through win32u). The driver
+ * counts what other processes hold, so the budget shrinks as the GPU fills. A budget of the whole card let Windows ML
+ * (Lightroom Classic's AI masks) reserve memory that other apps already used, and the driver crashed in
+ * vkAllocateMemory. */
+static BOOL query_video_memory(struct dxcore_adapter *adapter, DXCoreSegmentGroup segment_group,
+        DXCoreAdapterMemoryBudget *budget)
+{
+    D3DKMT_QUERYVIDEOMEMORYINFO query = {0};
+    D3DKMT_OPENADAPTERFROMLUID open = {0};
+    D3DKMT_CLOSEADAPTER close = {0};
+    BOOL ret;
+
+    if (segment_group > NonLocal) return FALSE;
+    memcpy(&open.AdapterLuid, &adapter->identifier.adapter_luid, sizeof(open.AdapterLuid));
+    if (D3DKMTOpenAdapterFromLuid(&open)) return FALSE;
+
+    query.hAdapter = open.hAdapter;
+    query.MemorySegmentGroup = segment_group == Local ? D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL
+            : D3DKMT_MEMORY_SEGMENT_GROUP_NON_LOCAL;
+    ret = !D3DKMTQueryVideoMemoryInfo(&query) && query.Budget;
+    if (ret)
+    {
+        budget->budget = query.Budget;
+        budget->currentUsage = query.CurrentUsage;
+        budget->availableForReservation = query.Budget / 2;
+        TRACE("segment group %u: budget %I64u MB, usage %I64u MB.\n", segment_group,
+                query.Budget >> 20, query.CurrentUsage >> 20);
+    }
+    close.hAdapter = open.hAdapter;
+    D3DKMTCloseAdapter(&close);
+    return ret;
+}
+
 static HRESULT STDMETHODCALLTYPE dxcore_adapter_QueryState(IDXCoreAdapter *iface, DXCoreAdapterState state, size_t state_details_size,
         const void *state_details, size_t buffer_size, void *buffer)
 {
@@ -302,12 +337,16 @@ static HRESULT STDMETHODCALLTYPE dxcore_adapter_QueryState(IDXCoreAdapter *iface
     if (!group || state_details_size < sizeof(*group) || !budget || buffer_size < sizeof(*budget))
         return E_INVALIDARG;
 
-    /* No usage tracking: report the whole segment as the budget, nothing used. Windows ML (DxO PureRAW 6) treats the
-     * E_NOTIMPL this returned before as a failed device and runs inference on the CPU. */
+    /* Windows ML (DxO PureRAW 6) treats the E_NOTIMPL this returned before as a failed device and runs inference on
+     * the CPU. */
     memset(budget, 0, sizeof(*budget));
-    budget->budget = group->segmentGroup == Local ? adapter->identifier.video_memory
-            : adapter->identifier.shared_system_memory;
-    budget->availableForReservation = budget->budget / 2;
+    if (!query_video_memory(adapter, group->segmentGroup, budget))
+    {
+        /* No usage tracking: report the whole segment as the budget, nothing used. */
+        budget->budget = group->segmentGroup == Local ? adapter->identifier.video_memory
+                : adapter->identifier.shared_system_memory;
+        budget->availableForReservation = budget->budget / 2;
+    }
     if (group->segmentGroup <= NonLocal)
         budget->currentReservation = adapter->reservation[group->segmentGroup];
     return S_OK;
